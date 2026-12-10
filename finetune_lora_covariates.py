@@ -49,6 +49,7 @@ BATCH_SIZE = 64                 # series per step, covariates included (target +
 SEED = 0
 
 OUTPUT_DIR = "Outputs/finetune_covariates"
+PROJECTION_CUTOFF = "2023Q2"    # cut-off of the single-projection chart (projection_<cut-off>.png)
 
 
 ############### Get installed #####################
@@ -177,9 +178,11 @@ def plot_accuracy(tables, path):
     styles = {"Zero-shot, no covariates": ("#8c8c8c", "-"), "Zero-shot, covariates": ("#8c8c8c", "--"),
               "LoRA, no covariates": ("#2a6fdb", "-"), "LoRA, covariates": ("#2a6fdb", "--")}
     fig, ax = plt.subplots(figsize=(10, 5.5))
+    average = tables["MAFE"].loc["Average"]
     for name in mafe.columns:
         color, style = styles.get(name, ("#1f1f1f", "-"))
-        ax.plot(mafe.index, mafe[name], color=color, linestyle=style, marker="o", markersize=4, linewidth=2, label=name)
+        ax.plot(mafe.index, mafe[name], color=color, linestyle=style, marker="o", markersize=4, linewidth=2,
+                label=f"{name}: average over horizons {average[name]:.2f}")
     ax.set_xticks(list(mafe.index), [f"{h}\n(n={int(n[h])})" for h in mafe.index], fontsize=8)
     ax.set_xlabel("Forecast horizon (quarters); n = number of forecasts scored")
     ax.set_ylabel(f"MAFE ({cs.unit(RUN)})")
@@ -215,6 +218,50 @@ def report_accuracy(results, out_dir):
     print(f"Saved {path} and accuracy_by_horizon.png")
 
 
+def plot_projection(results, series, cutoff, path):
+    """The projections made at one cut-off by the four variants, against the observed series."""
+    q = cs.quarter(cutoff)
+    observed = series.set_index(series["DATE"].dt.to_period("Q"))[cs.TARGET_COLUMN]
+    r = results[results["cutoff"].dt.to_period("Q") == q]
+    if r.empty:
+        print(f"  no forecasts made at {q}: projection chart skipped")
+        return
+    last_target = q + int(r["horizon"].max())
+    shown = observed[(observed.index >= q - 12) & (observed.index <= last_target)]
+    styles = {"Zero-shot, no covariates": ("#8c8c8c", "-"), "Zero-shot, covariates": ("#8c8c8c", "--"),
+              "LoRA, no covariates": ("#2a6fdb", "-"), "LoRA, covariates": ("#2a6fdb", "--")}
+    fig, ax = plt.subplots(figsize=(11, 5.5))
+    ax.plot(shown.index.to_timestamp(), shown.to_numpy(), color="#1f1f1f", linewidth=2.2, marker="o",
+            markersize=3, label="Observed")
+    rows = []
+    for name in VARIANTS:
+        path_ = r[r["variant"] == name].sort_values("horizon")
+        if path_.empty:
+            continue
+        color, style = styles[name]
+        x = [q.to_timestamp()] + [(q + int(h)).to_timestamp() for h in path_["horizon"]]
+        y = [observed.get(q, np.nan)] + list(path_["predictions"])
+        err = (path_["predictions"] - path_["actual"]).abs().mean()
+        ax.plot(x, y, color=color, linestyle=style, linewidth=2, marker="o", markersize=3,
+                label=f"{name} (MAFE {err:.2f} over {path_['actual'].notna().sum()} quarters)")
+        rows.append(path_.set_index("target_quarter")["predictions"].rename(name))
+    ax.axvline(q.to_timestamp(), color="#595959", linestyle=":", linewidth=1)
+    ax.text(q.to_timestamp(), ax.get_ylim()[1], f" cut-off {q}", va="top", fontsize=8, color="#595959")
+    ax.axhline(0, color="#595959", linewidth=0.6)
+    ax.set_ylabel(f"{cs.TARGET_COLUMN}, {cs.unit(RUN)}")
+    ax.set_title(f"Projections made at {q} (data up to {q}) vs observed; quarters after {cs.LAST_FINAL} not final yet")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    table = pd.concat(rows, axis=1)
+    table.insert(0, "Observed", [observed.get(t, np.nan) for t in table.index])
+    print(f"\nProjections made at {q}:")
+    print(table.round(2).to_string())
+    print(f"Saved {path}")
+
+
 def rescore():
     """Accuracy tables from the forecasts already saved by a previous run (no model)."""
     out_dir = os.path.join(OUTPUT_DIR, RUN)
@@ -222,6 +269,9 @@ def rescore():
                             parse_dates=["cutoff"])
     results["target_quarter"] = pd.PeriodIndex(results["target_quarter"], freq="Q")
     report_accuracy(results, out_dir)
+    series = cs.Experiment(None, cs.load_data(), RUN).series     # observed values only, no model
+    plot_projection(results, series, PROJECTION_CUTOFF,
+                    os.path.join(out_dir, f"projection_{cs.quarter(PROJECTION_CUTOFF)}.png"))
 
 
 def plot(results, series, path):
@@ -327,6 +377,8 @@ def main(pipeline=None):
     plot(results, series, os.path.join(out_dir, "hair_charts.png"))
     print(f"Saved {path} and hair_charts.png")
     report_accuracy(results, out_dir)
+    plot_projection(results, series, PROJECTION_CUTOFF,
+                    os.path.join(out_dir, f"projection_{cs.quarter(PROJECTION_CUTOFF)}.png"))
 
 
 if __name__ == "__main__":
