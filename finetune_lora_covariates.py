@@ -244,7 +244,8 @@ def plot_projection(results, series, cutoff, path):
         err = (path_["predictions"] - path_["actual"]).abs().mean()
         ax.plot(x, y, color=color, linestyle=style, linewidth=2, marker="o", markersize=3,
                 label=f"{name} (MAFE {err:.2f} over {path_['actual'].notna().sum()} quarters)")
-        rows.append(path_.set_index("target_quarter")["predictions"].rename(name))
+        targets = pd.PeriodIndex([q + int(h) for h in path_["horizon"]], name="target_quarter")
+        rows.append(pd.Series(path_["predictions"].to_numpy(), index=targets, name=name))
     ax.axvline(q.to_timestamp(), color="#595959", linestyle=":", linewidth=1)
     ax.text(q.to_timestamp(), ax.get_ylim()[1], f" cut-off {q}", va="top", fontsize=8, color="#595959")
     ax.axhline(0, color="#595959", linewidth=0.6)
