@@ -27,6 +27,8 @@
 #      - combinations_ranking.png, combinations_by_horizon.png, combinations_by_year.png
 #      - combinations_best_sets.png : part des prévisions où chaque ensemble fait partie des
 #        BEST_K meilleurs, par année
+#      - feuille set_contents : les séries exactes derrière chaque nom d'ensemble (un nom
+#        comme "fr_ltn" désigne un groupe : fr_ltn, fr_ltn_2y, fr_ltn_3y, fr_ltn_5y)
 #                         -----
 #  A.Petronevich et AI
 ############################################################################################
@@ -369,9 +371,24 @@ def plot_best_sets(by_year, run, path):
 
 ################## Save #####################################
 
-def save_excel(path, summary, horizon_table, year_table, used, weights, averages, chosen=None, best_share=None):
+def set_contents(run):
+    """The exact series behind each set name, as recorded by covariate_selection.py (each
+    name in a set is a group: e.g. fr_ltn = fr_ltn, fr_ltn_2y, fr_ltn_3y, fr_ltn_5y)."""
+    path = os.path.join(run_dir(run), "covariate_selection.xlsx")
+    table = pd.read_excel(path, sheet_name="sets").fillna("")
+    table["set"] = table["set"].str.replace(r"\s*\[selected\]", "", regex=True)
+    cols = [c for c in table.columns if "covariates" in c]
+    table["number of series"] = table[cols].apply(
+        lambda r: sum(len([x for x in str(v).split(", ") if x]) for v in r), axis=1)
+    return table
+
+
+def save_excel(path, summary, horizon_table, year_table, used, weights, averages, chosen=None, best_share=None,
+               contents=None):
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         summary.to_excel(writer, sheet_name="summary", index=False)
+        if contents is not None:
+            contents.to_excel(writer, sheet_name="set_contents", index=False)
         horizon_table.to_excel(writer, sheet_name="ratio_by_horizon_eval")
         year_table.to_excel(writer, sheet_name="ratio_by_year")
         pd.DataFrame([{"average": k, "sets averaged": ", ".join(v), "number of sets": len(v)} for k, v in used.items()]
@@ -425,8 +442,9 @@ def main():
             labels[best_name] = best_label(best_name, best_share[1])
             print(f"\n  {labels[best_name]}", flush=True)
             plot_best_sets(best_share[0], run, os.path.join(out, "combinations_best_sets.png"))
+        contents = set_contents(run)
         save_excel(os.path.join(out, "combinations.xlsx"), summary, horizon_table, year_table, used, weights, averages,
-                   chosen, best_share)
+                   chosen, best_share, contents)
         note = f"{best_name}: {best_note(best_share[1])}" if best_share is not None else ""
         plot_ranking(summary, run, os.path.join(out, "combinations_ranking.png"), note)
         main_rows = [r for r in horizon_table.index
