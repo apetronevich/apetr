@@ -20,7 +20,11 @@
 #    Outputs (OUTPUT_DIR/<RUN>) :
 #      - finetune_covariates.xlsx : MAFE/RMSE par horizon des 4 prévisions, ratios au
 #        zero-shot sans covariables, Diebold-Mariano, pertes d'entraînement, durées, prévisions
+#      - accuracy_by_horizon.xlsx / .png : MAFE, RMSE, biais et nombre de prévisions par
+#        horizon, pour chacune des 4 variantes (toutes les prévisions faites après 2022Q4)
 #      - hair_charts.png ; checkpoints/ : un adaptateur LoRA par variante et date
+#    "python finetune_lora_covariates.py --rescore" recalcule les tableaux de précision à
+#    partir des prévisions déjà enregistrées, sans relancer le modèle.
 #                         -----
 #  A.Petronevich et AI
 ############################################################################################
@@ -146,6 +150,80 @@ def dm_test(s, base):
     return pd.DataFrame(rows, index=["DM stat", "p-value"]).T
 
 
+def accuracy_by_horizon(results):
+    """Accuracy of each variant at each horizon, on every forecast whose target quarter is
+    in EVAL_START..LAST_OBSERVED: MAFE, RMSE, mean error (bias), number of forecasts, and
+    MAFE ratio to zero-shot without covariates. One table per measure, horizons in rows."""
+    s = results[(results["target_quarter"] >= cs.quarter(EVAL_START)) &
+                (results["target_quarter"] <= cs.quarter(cs.LAST_OBSERVED)) & results["actual"].notna()]
+    e = (s["predictions"] - s["actual"]).rename("e")
+    g = pd.concat([s[["variant", "horizon"]], e], axis=1).groupby(["horizon", "variant"])["e"]
+    order = [v for v in VARIANTS if v in set(s["variant"])]
+    tables = {
+        "MAFE": g.apply(lambda x: x.abs().mean()).unstack("variant")[order],
+        "RMSE": g.apply(lambda x: np.sqrt((x ** 2).mean())).unstack("variant")[order],
+        "Bias (mean error)": g.mean().unstack("variant")[order],
+        "N forecasts": g.size().unstack("variant")[order],
+    }
+    tables["MAFE ratio to zero-shot, no cov."] = tables["MAFE"].div(tables["MAFE"]["Zero-shot, no covariates"], axis=0)
+    for t in tables.values():
+        t.loc["Average"] = t.mean() if t is not tables["N forecasts"] else t.sum()
+    return tables
+
+
+def plot_accuracy(tables, path):
+    mafe = tables["MAFE"].drop(index="Average")
+    n = tables["N forecasts"].drop(index="Average").iloc[:, 0]
+    styles = {"Zero-shot, no covariates": ("#8c8c8c", "-"), "Zero-shot, covariates": ("#8c8c8c", "--"),
+              "LoRA, no covariates": ("#2a6fdb", "-"), "LoRA, covariates": ("#2a6fdb", "--")}
+    fig, ax = plt.subplots(figsize=(10, 5.5))
+    for name in mafe.columns:
+        color, style = styles.get(name, ("#1f1f1f", "-"))
+        ax.plot(mafe.index, mafe[name], color=color, linestyle=style, marker="o", markersize=4, linewidth=2, label=name)
+    ax.set_xticks(list(mafe.index), [f"{h}\n(n={int(n[h])})" for h in mafe.index], fontsize=8)
+    ax.set_xlabel("Forecast horizon (quarters); n = number of forecasts scored")
+    ax.set_ylabel(f"MAFE ({cs.unit(RUN)})")
+    ax.set_title(f"Accuracy by horizon, target quarters {EVAL_START} to {cs.LAST_OBSERVED} "
+                 f"(not final after {cs.LAST_FINAL})")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def report_accuracy(results, out_dir):
+    tables = accuracy_by_horizon(results)
+    print("\nMAFE by horizon (last row: average over horizons):")
+    print(tables["MAFE"].round(3).to_string())
+    print("\nNumber of forecasts scored by horizon:", tables["N forecasts"].iloc[:-1, 0].astype(int).tolist())
+    path = os.path.join(out_dir, "accuracy_by_horizon.xlsx")
+    try:
+        writer = pd.ExcelWriter(path, engine="openpyxl")
+    except PermissionError:
+        path = path.replace(".xlsx", f"_{pd.Timestamp.now():%Y%m%d_%H%M%S}.xlsx")
+        writer = pd.ExcelWriter(path, engine="openpyxl")
+    with writer:
+        row = 0
+        for name, table in tables.items():    # all measures on one sheet, one block each
+            pd.DataFrame({name: []}).to_excel(writer, sheet_name="accuracy_by_horizon", startrow=row, index=False)
+            table.to_excel(writer, sheet_name="accuracy_by_horizon", startrow=row + 1)
+            row += len(table) + 4
+        for name, table in tables.items():
+            table.to_excel(writer, sheet_name=name.split(" (")[0][:31])
+    plot_accuracy(tables, os.path.join(out_dir, "accuracy_by_horizon.png"))
+    print(f"Saved {path} and accuracy_by_horizon.png")
+
+
+def rescore():
+    """Accuracy tables from the forecasts already saved by a previous run (no model)."""
+    out_dir = os.path.join(OUTPUT_DIR, RUN)
+    results = pd.read_excel(os.path.join(out_dir, "finetune_covariates.xlsx"), sheet_name="forecasts",
+                            parse_dates=["cutoff"])
+    results["target_quarter"] = pd.PeriodIndex(results["target_quarter"], freq="Q")
+    report_accuracy(results, out_dir)
+
+
 def plot(results, series, path):
     observed = series.set_index(series["DATE"].dt.to_period("Q"))[cs.TARGET_COLUMN]
     observed = observed[observed.index >= cs.quarter(EVAL_START) - 16]
@@ -248,7 +326,9 @@ def main(pipeline=None):
             writer, sheet_name="forecasts", index=False)
     plot(results, series, os.path.join(out_dir, "hair_charts.png"))
     print(f"Saved {path} and hair_charts.png")
+    report_accuracy(results, out_dir)
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    rescore() if "--rescore" in sys.argv else main()
