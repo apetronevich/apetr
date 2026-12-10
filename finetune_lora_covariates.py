@@ -23,6 +23,12 @@
 #      - accuracy_by_horizon.xlsx / .png : MAFE, RMSE, biais et nombre de prévisions par
 #        horizon, pour chacune des 4 variantes (toutes les prévisions faites après 2022Q4)
 #      - hair_charts.png ; checkpoints/ : un adaptateur LoRA par variante et date
+#    Test du nombre d'étapes : VARIANTS_TO_RUN limite les variantes relancées (p. ex. LoRA avec
+#    covariables seulement, NUM_STEPS = 1000) ; leurs résultats vont dans OUTPUT_DIR/<RUN>/<TAG>
+#    et sont comparés aux prévisions d'un run précédent (PREVIOUS_RUN), dont les variantes
+#    LoRA sont renommées avec leur nombre d'étapes (p. ex. "LoRA, covariates, 200 steps").
+#    USE_VALIDATION : les 12 derniers trimestres avant chaque refit servent de validation et
+#    l'étape au plus faible erreur de validation est retenue (pas d'étape au-delà de l'optimum).
 #    "python finetune_lora_covariates.py --rescore" recalcule les tableaux de précision à
 #    partir des prévisions déjà enregistrées, sans relancer le modèle.
 #                         -----
@@ -36,7 +42,7 @@ RUN = "qoq_cov"                 # "level", "qoq" or "qoq_cov" (see covariate_sel
 COVARIATE_GROUPS = ["BRENT", "TEURIBOR", "USDEXR", "fr_cmd", "fr_cxd", "fr_een", "fr_ltn", "fr_wdr"]
 EVAL_START = "2023Q1"           # first target quarter scored; the last is LAST_OBSERVED
 
-REFIT_EVERY = 4                 # quarters between two re-trainings of each adapter
+REFIT_EVERY = 8                 # quarters between two re-trainings of each adapter (8: refits 2022Q4, 2024Q4)
 LORA_CONFIG = {                 # Chronos2's default LoRA configuration
     "r": 8,
     "lora_alpha": 16,
@@ -44,9 +50,17 @@ LORA_CONFIG = {                 # Chronos2's default LoRA configuration
                        "self_attention.o", "output_patch_embedding.output_layer"],
 }
 LEARNING_RATE = 1e-5            # the value Chronos2 recommends for LoRA
-NUM_STEPS = 200
+NUM_STEPS = 1000
 BATCH_SIZE = 64                 # series per step, covariates included (target + 18 covariates = 19 per window)
 SEED = 0
+USE_VALIDATION = True           # hold out the last 12 quarters before each refit; keep the best step
+
+# Steps test. VARIANTS_TO_RUN = None runs all four variants (as the first run). Otherwise only
+# the variants listed are run, and the variants of PREVIOUS_RUN are added for comparison.
+VARIANTS_TO_RUN = ["LoRA, covariates"]
+PREVIOUS_RUN = "Outputs/finetune_covariates/qoq_cov/finetune_covariates.xlsx"   # None: no comparison
+PREVIOUS_STEPS = 200            # number of steps of PREVIOUS_RUN's LoRA fits (used in the labels)
+TAG = f"steps{NUM_STEPS}"       # sub-folder of this run's results ("" : OUTPUT_DIR/<RUN> itself)
 
 OUTPUT_DIR = "Outputs/finetune_covariates"
 PROJECTION_CUTOFF = "2023Q2"    # cut-off of the single-projection chart (projection_<cut-off>.png)
@@ -101,23 +115,38 @@ def training_input(series, pos, covariates):
     return [window[cs.TARGET_COLUMN].to_numpy(dtype=float)]
 
 
-def fine_tune(pipeline, series, pos, covariates, variant, label):
+def held_out(inputs, n):
+    """The same inputs without their last n quarters (target and covariates)."""
+    if isinstance(inputs[0], dict):
+        return [{"target": x["target"][:-n],
+                 "past_covariates": {c: v[:-n] for c, v in x["past_covariates"].items()}} for x in inputs]
+    return [x[:-n] for x in inputs]
+
+
+def fine_tune(pipeline, series, pos, covariates, variant, label, out_dir):
     np.random.seed(SEED + pos)    # the training windows are drawn with numpy
     recorder = loss_recorder()
     start = time.time()
+    inputs = training_input(series, pos, covariates)
+    extra = {}
+    if USE_VALIDATION:            # train without the last 12 quarters, validate on them
+        every = max(NUM_STEPS // 10, 1)
+        extra = dict(validation_inputs=inputs, eval_steps=every, save_steps=every)
+        inputs = held_out(inputs, cs.PREDICTION_LENGTH)
     tuned = pipeline.fit(
-        inputs=training_input(series, pos, covariates),
+        inputs=inputs,
         prediction_length=cs.PREDICTION_LENGTH,
         finetune_mode="lora",
         lora_config=dict(LORA_CONFIG),
         learning_rate=LEARNING_RATE,
         num_steps=NUM_STEPS,
         batch_size=BATCH_SIZE,
-        output_dir=os.path.join(OUTPUT_DIR, RUN, "checkpoints", variant, label),
+        output_dir=os.path.join(out_dir, "checkpoints", variant, label),
         callbacks=[recorder],
         remove_printer_callback=True,
         seed=SEED,
         logging_steps=max(NUM_STEPS // 10, 1),
+        **extra,
     )
     return tuned, recorder.history, time.time() - start
 
@@ -130,6 +159,25 @@ VARIANTS = {    # name -> (fine-tuned, uses covariates)
     "LoRA, no covariates": (True, False),
     "LoRA, covariates": (True, True),
 }
+
+
+def variant_order(results):
+    """Variants in the order they were run or added (zero-shot first)."""
+    names = list(dict.fromkeys(results["variant"]))
+    return sorted(names, key=lambda v: (not v.startswith("Zero-shot"), "no covariates" not in v, names.index(v)))
+
+
+def style(name):
+    """Grey for zero-shot, blue for LoRA (darker for the run with the most steps), dashed
+    with covariates."""
+    dashed = "--" if ("covariates" in name and "no covariates" not in name) else "-"
+    if name.startswith("Zero-shot"):
+        return "#8c8c8c", dashed
+    if f", {NUM_STEPS} steps" in name:
+        return "#0b2f6b", dashed           # this run
+    if "steps" in name:
+        return "#8fb8f5", dashed           # previous run
+    return "#2a6fdb", dashed
 
 
 def score(results):
@@ -159,7 +207,7 @@ def accuracy_by_horizon(results):
                 (results["target_quarter"] <= cs.quarter(cs.LAST_OBSERVED)) & results["actual"].notna()]
     e = (s["predictions"] - s["actual"]).rename("e")
     g = pd.concat([s[["variant", "horizon"]], e], axis=1).groupby(["horizon", "variant"])["e"]
-    order = [v for v in VARIANTS if v in set(s["variant"])]
+    order = variant_order(s)
     tables = {
         "MAFE": g.apply(lambda x: x.abs().mean()).unstack("variant")[order],
         "RMSE": g.apply(lambda x: np.sqrt((x ** 2).mean())).unstack("variant")[order],
@@ -175,13 +223,11 @@ def accuracy_by_horizon(results):
 def plot_accuracy(tables, path):
     mafe = tables["MAFE"].drop(index="Average")
     n = tables["N forecasts"].drop(index="Average").iloc[:, 0]
-    styles = {"Zero-shot, no covariates": ("#8c8c8c", "-"), "Zero-shot, covariates": ("#8c8c8c", "--"),
-              "LoRA, no covariates": ("#2a6fdb", "-"), "LoRA, covariates": ("#2a6fdb", "--")}
     fig, ax = plt.subplots(figsize=(10, 5.5))
     average = tables["MAFE"].loc["Average"]
     for name in mafe.columns:
-        color, style = styles.get(name, ("#1f1f1f", "-"))
-        ax.plot(mafe.index, mafe[name], color=color, linestyle=style, marker="o", markersize=4, linewidth=2,
+        color, dash = style(name)
+        ax.plot(mafe.index, mafe[name], color=color, linestyle=dash, marker="o", markersize=4, linewidth=2,
                 label=f"{name}: average over horizons {average[name]:.2f}")
     ax.set_xticks(list(mafe.index), [f"{h}\n(n={int(n[h])})" for h in mafe.index], fontsize=8)
     ax.set_xlabel("Forecast horizon (quarters); n = number of forecasts scored")
@@ -228,21 +274,17 @@ def plot_projection(results, series, cutoff, path):
         return
     last_target = q + int(r["horizon"].max())
     shown = observed[(observed.index >= q - 12) & (observed.index <= last_target)]
-    styles = {"Zero-shot, no covariates": ("#8c8c8c", "-"), "Zero-shot, covariates": ("#8c8c8c", "--"),
-              "LoRA, no covariates": ("#2a6fdb", "-"), "LoRA, covariates": ("#2a6fdb", "--")}
     fig, ax = plt.subplots(figsize=(11, 5.5))
     ax.plot(shown.index.to_timestamp(), shown.to_numpy(), color="#1f1f1f", linewidth=2.2, marker="o",
             markersize=3, label="Observed")
     rows = []
-    for name in VARIANTS:
+    for name in variant_order(r):
         path_ = r[r["variant"] == name].sort_values("horizon")
-        if path_.empty:
-            continue
-        color, style = styles[name]
+        color, dash = style(name)
         x = [q.to_timestamp()] + [(q + int(h)).to_timestamp() for h in path_["horizon"]]
         y = [observed.get(q, np.nan)] + list(path_["predictions"])
         err = (path_["predictions"] - path_["actual"]).abs().mean()
-        ax.plot(x, y, color=color, linestyle=style, linewidth=2, marker="o", markersize=3,
+        ax.plot(x, y, color=color, linestyle=dash, linewidth=2, marker="o", markersize=3,
                 label=f"{name} (MAFE {err:.2f} over {path_['actual'].notna().sum()} quarters)")
         targets = pd.PeriodIndex([q + int(h) for h in path_["horizon"]], name="target_quarter")
         rows.append(pd.Series(path_["predictions"].to_numpy(), index=targets, name=name))
@@ -263,9 +305,26 @@ def plot_projection(results, series, cutoff, path):
     print(f"Saved {path}")
 
 
+def results_dir():
+    return os.path.join(OUTPUT_DIR, RUN, TAG) if VARIANTS_TO_RUN is not None and TAG else os.path.join(OUTPUT_DIR, RUN)
+
+
+def previous_results():
+    """Forecasts of PREVIOUS_RUN, LoRA variants labelled with their number of steps."""
+    if VARIANTS_TO_RUN is None or not PREVIOUS_RUN:
+        return None
+    if not os.path.exists(PREVIOUS_RUN):
+        print(f"  {PREVIOUS_RUN} not found: no comparison with the previous run")
+        return None
+    prev = pd.read_excel(PREVIOUS_RUN, sheet_name="forecasts", parse_dates=["cutoff"])
+    prev["target_quarter"] = pd.PeriodIndex(prev["target_quarter"], freq="Q")
+    prev["variant"] = [f"{v}, {PREVIOUS_STEPS} steps" if v.startswith("LoRA") else v for v in prev["variant"]]
+    return prev
+
+
 def rescore():
     """Accuracy tables from the forecasts already saved by a previous run (no model)."""
-    out_dir = os.path.join(OUTPUT_DIR, RUN)
+    out_dir = results_dir()
     results = pd.read_excel(os.path.join(out_dir, "finetune_covariates.xlsx"), sheet_name="forecasts",
                             parse_dates=["cutoff"])
     results["target_quarter"] = pd.PeriodIndex(results["target_quarter"], freq="Q")
@@ -278,9 +337,10 @@ def rescore():
 def plot(results, series, path):
     observed = series.set_index(series["DATE"].dt.to_period("Q"))[cs.TARGET_COLUMN]
     observed = observed[observed.index >= cs.quarter(EVAL_START) - 16]
-    fig, axes = plt.subplots(len(VARIANTS), 1, figsize=(11, 3.2 * len(VARIANTS) + 1), sharex=True, sharey=True)
-    for ax, (name, (tuned, _)) in zip(axes, VARIANTS.items()):
-        color = "#2a6fdb" if tuned else "#8c8c8c"
+    names = variant_order(results)
+    fig, axes = plt.subplots(len(names), 1, figsize=(11, 3.2 * len(names) + 1), sharex=True, sharey=True)
+    for ax, name in zip(np.atleast_1d(axes), names):
+        color = style(name)[0]
         r = results[results["variant"] == name]
         for cutoff, hair in r.groupby("cutoff"):
             q = cutoff.to_period("Q")
@@ -302,8 +362,12 @@ def plot(results, series, path):
 def main(pipeline=None):
     if pipeline is None:
         pipeline = load_model()
-    out_dir = os.path.join(OUTPUT_DIR, RUN)
+    out_dir = results_dir()
     os.makedirs(out_dir, exist_ok=True)
+    prev = previous_results()
+    to_run = {n: v for n, v in VARIANTS.items()
+              if VARIANTS_TO_RUN is None or n in VARIANTS_TO_RUN or (prev is None and not v[0])}
+    suffix = f", {NUM_STEPS} steps" if VARIANTS_TO_RUN is not None else ""
 
     data = cs.load_data()
     exp = cs.Experiment(pipeline, data, RUN)       # target and covariates transformed as in the backtest
@@ -316,14 +380,17 @@ def main(pipeline=None):
     last = len(series) - 1
     cutoffs = [p for p in range(last) if quarters.iloc[p] >= cs.quarter(EVAL_START) - 1]
     refits = cutoffs[::REFIT_EVERY]
-    n_fits = len(refits) * sum(t for t, _ in VARIANTS.values())
+    n_fits = len(refits) * sum(t for t, _ in to_run.values())
     print(f"{cs.TARGET_COLUMN}, {cs.unit(RUN)}: {len(covariates)} past-only covariates, cut-offs "
           f"{quarters.iloc[cutoffs[0]]} to {quarters.iloc[cutoffs[-1]]}, {len(refits)} refits, "
-          f"{n_fits} fine-tunings of {NUM_STEPS} steps", flush=True)
+          f"{n_fits} fine-tunings of {NUM_STEPS} steps"
+          f"{' (validation: last 12 quarters before each refit, best step kept)' if USE_VALIDATION else ''}", flush=True)
 
     results, training, timings = [], [], []
-    for name, (tuned, use_cov) in VARIANTS.items():
+    for name, (tuned, use_cov) in to_run.items():
         cov = covariates if use_cov else []
+        if tuned:
+            name += suffix
         if not tuned:
             pred = cs.forecast(pipeline, series, exp.full, cov, [], cutoffs)
             results.append(pred.assign(variant=name, refit=""))
@@ -331,19 +398,27 @@ def main(pipeline=None):
         for k, pos in enumerate(refits):
             block = [c for c in cutoffs if pos <= c < (refits[k + 1] if k + 1 < len(refits) else last)]
             label = str(quarters.iloc[pos])
-            model, history, seconds = fine_tune(pipeline, series, pos, cov, name, label)
+            model, history, seconds = fine_tune(pipeline, series, pos, cov, name, label, out_dir)
             timings.append({"variant": name, "refit": label, "seconds": seconds})
             training += [{"variant": name, "refit": label, **h} for h in history]
             done = len(timings)
             losses = [h["loss"] for h in history if "loss" in h]
             loss_text = f", loss {losses[0]:.3g} -> {losses[-1]:.3g}" if losses else ""
+            evals = [(h["step"], h["eval_loss"]) for h in history if "eval_loss" in h]
+            if evals:
+                best = min(evals, key=lambda x: x[1])
+                loss_text += (f", validation loss {evals[0][1]:.3g} (step {evals[0][0]}) -> best {best[1]:.3g} "
+                              f"at step {best[0]} (kept), last {evals[-1][1]:.3g}")
             print(f"  {name}, refit {label}: {seconds / 60:.1f} min{loss_text}; "
                   f"about {np.mean([t['seconds'] for t in timings]) * (n_fits - done) / 60:.0f} min left", flush=True)
             pred = cs.forecast(model, series, exp.full, cov, [], block)
             results.append(pred.assign(variant=name, refit=label))
 
     results = pd.concat(results).merge(exp.truth, on=["cutoff", "horizon"])
-    scores = {name: score(results[results["variant"] == name]) for name in VARIANTS}
+    if prev is not None:      # the previous run's forecasts at the same cut-offs, for comparison
+        prev = prev[prev["cutoff"].isin(results["cutoff"].unique())]
+        results = pd.concat([prev[results.columns], results], ignore_index=True)
+    scores = {name: score(results[results["variant"] == name]) for name in variant_order(results)}
     base_tab, base = scores["Zero-shot, no covariates"]
     rows, by_horizon = [], {}
     for name, (tab, s) in scores.items():
